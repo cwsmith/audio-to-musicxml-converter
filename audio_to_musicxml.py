@@ -494,13 +494,18 @@ class AudioToMusicXMLConverter:
             tempos = []
             for hop in [256, 512, 1024]:
                 tempo, _ = librosa.beat.beat_track(y=analysis_audio, sr=self.sample_rate, hop_length=hop)
-                tempos.append(tempo)
-            tempo = np.median(tempos)
+                tempos.append(self._scalar_tempo(tempo))
+            tempo = float(np.median(tempos))
             _, beats = librosa.beat.beat_track(y=analysis_audio, sr=self.sample_rate, units='time')
             return tempo, beats
         else:
             tempo, beats = librosa.beat.beat_track(y=analysis_audio, sr=self.sample_rate, units='time')
-            return tempo, beats
+            return self._scalar_tempo(tempo), beats
+    
+    @staticmethod
+    def _scalar_tempo(tempo) -> float:
+        """librosa >= 0.10 returns tempo as a 1-element array; reduce it to a float"""
+        return float(np.asarray(tempo).reshape(-1)[0])
     
     def detect_key(self, audio: np.ndarray) -> Tuple[str, str]:
         """Detect musical key of the audio"""
@@ -599,7 +604,7 @@ class AudioToMusicXMLConverter:
             downbeats = beats[::4] if len(beats) >= 4 else beats  # Estimate every 4th beat
         
         # Calculate tempo stability and variations
-        tempo_track = librosa.beat.tempo(onset_envelope=onset_envelope, sr=self.sample_rate)
+        tempo_track = librosa.feature.rhythm.tempo(onset_envelope=onset_envelope, sr=self.sample_rate)
         
         # Calculate rhythm patterns
         beat_intervals = np.diff(beats) if len(beats) > 1 else np.array([60/tempo])
