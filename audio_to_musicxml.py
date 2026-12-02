@@ -53,12 +53,24 @@ class AudioToMusicXMLConverter:
         """Load audio file preserving original characteristics unless transformations require mono"""
         start_time = time.time()
         try:
-            # Get original file info
-            info = sf.info(file_path)
-            original_sr = info.samplerate
-            self.original_channels = info.channels
-            self.original_format = info.format
-            self.original_subtype = info.subtype  # Preserve bit depth info
+            # Get original file info. libsndfile can't open some containers
+            # (e.g. M4A/MP4 with AAC/ALAC), so decode those through ffmpeg.
+            decoded = None
+            try:
+                info = sf.info(file_path)
+                original_sr = info.samplerate
+                original_channels = info.channels
+                self.original_format = info.format
+                self.original_subtype = info.subtype  # Preserve bit depth info
+            except sf.LibsndfileError:
+                if self.config.get('verbose'):
+                    print("Format not supported by libsndfile; decoding with ffmpeg")
+                decoded, original_sr, codec, container = self._decode_with_ffmpeg(file_path)
+                original_channels = decoded.shape[0]
+                self.original_format = container
+                # Compressed source: no meaningful bit depth, saved output uses PCM_16
+                self.original_subtype = codec
+            self.original_channels = original_channels
             
             # Determine if we need to force mono (only if specific transformations require it)
             force_mono = self._requires_mono_processing()
@@ -79,12 +91,22 @@ class AudioToMusicXMLConverter:
             self.sample_rate = target_sr
             
             # Load audio preserving stereo unless forced to mono
-            if preserve_stereo and not force_mono and self.original_channels > 1:
-                audio, sr = librosa.load(file_path, sr=target_sr, mono=False)
+            keep_channels = preserve_stereo and not force_mono and self.original_channels > 1
+            if decoded is not None:
+                # Mirror librosa.load: downmix, then resample, then drop singleton dims
+                audio = decoded if keep_channels else librosa.to_mono(decoded)
+                if resampling_occurred:
+                    audio = librosa.resample(audio, orig_sr=original_sr, target_sr=target_sr)
+                audio = np.squeeze(audio)
+            
+            if keep_channels:
+                if decoded is None:
+                    audio, sr = librosa.load(file_path, sr=target_sr, mono=False)
                 if self.config.get('verbose'):
                     print(f"Loaded as {self.original_channels}-channel audio")
             else:
-                audio, sr = librosa.load(file_path, sr=target_sr, mono=True)
+                if decoded is None:
+                    audio, sr = librosa.load(file_path, sr=target_sr, mono=True)
                 self.original_channels = 1
                 if self.config.get('verbose'):
                     print("Loaded as mono audio")
@@ -93,9 +115,9 @@ class AudioToMusicXMLConverter:
             self.processing_stats['load_time'] = time.time() - start_time
             self.processing_stats['original_sr'] = original_sr
             self.processing_stats['target_sr'] = target_sr
-            self.processing_stats['original_channels'] = info.channels
+            self.processing_stats['original_channels'] = original_channels
             self.processing_stats['processed_channels'] = self.original_channels
-            self.processing_stats['original_subtype'] = info.subtype
+            self.processing_stats['original_subtype'] = self.original_subtype
             
             if audio.ndim == 1:
                 self.processing_stats['duration'] = len(audio) / target_sr
@@ -105,6 +127,47 @@ class AudioToMusicXMLConverter:
             return audio, resampling_occurred
         except Exception as e:
             raise Exception(f"Error loading audio file: {e}")
+    
+    def _decode_with_ffmpeg(self, file_path: str) -> Tuple[np.ndarray, int, str, str]:
+        """Decode a file libsndfile can't read (e.g. M4A) using ffmpeg.
+        
+        Returns (audio shaped (channels, samples) as float32, native sample rate,
+        codec name, container name). Audio is decoded at its native rate and
+        channel count so the caller can resample/downmix the same way librosa does.
+        """
+        try:
+            import ffmpeg
+        except ImportError:
+            raise RuntimeError("ffmpeg-python is required to read this format: pip install ffmpeg-python")
+        
+        try:
+            probe = ffmpeg.probe(file_path, select_streams='a:0')
+        except ffmpeg.Error as e:
+            raise RuntimeError(f"ffprobe failed: {self._ffmpeg_error_line(e)}")
+        if not probe.get('streams'):
+            raise RuntimeError("no audio stream found")
+        stream = probe['streams'][0]
+        sr = int(stream['sample_rate'])
+        channels = int(stream['channels'])
+        
+        try:
+            out, _ = (
+                ffmpeg.input(file_path)
+                .output('pipe:', format='f32le', acodec='pcm_f32le', map='0:a:0')
+                .run(capture_stdout=True, capture_stderr=True)
+            )
+        except ffmpeg.Error as e:
+            raise RuntimeError(f"ffmpeg decode failed: {self._ffmpeg_error_line(e)}")
+        
+        audio = np.frombuffer(out, dtype=np.float32).reshape(-1, channels).T.copy()
+        container = probe.get('format', {}).get('format_name', 'unknown').upper()
+        return audio, sr, stream.get('codec_name', 'unknown').upper(), container
+    
+    @staticmethod
+    def _ffmpeg_error_line(err) -> str:
+        """Last non-empty stderr line of an ffmpeg.Error (skips the version banner)"""
+        lines = [l for l in (err.stderr or b'').decode(errors='replace').splitlines() if l.strip()]
+        return lines[-1] if lines else str(err)
     
     def _requires_mono_processing(self) -> bool:
         """Check if any current transformations require mono processing"""
