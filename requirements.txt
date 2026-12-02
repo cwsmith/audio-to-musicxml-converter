@@ -30,7 +30,6 @@ aubio>=0.4.9
 numba>=0.56.0
 
 # Advanced audio features (optional)
-madmom>=0.16.1
 essentia>=2.1b6.dev374
 
 # Installation notes:
@@ -47,7 +46,6 @@ essentia>=2.1b6.dev374
 #
 # Some optional libraries may require compilation:
 # - essentia: May need additional system dependencies
-# - madmom: Requires numpy to be installed first
 # - aubio: May need libaubio system package
 #
 # Minimal installation (just core features):
